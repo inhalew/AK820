@@ -1,12 +1,14 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <poll.h>
 #include <time.h>
-#include <stdlib.h>
 
 static unsigned char data[65536];
 
@@ -32,37 +34,122 @@ int readtext(const char *path, char *target, int size)
     return 1;
 }
 
+int readfile(const char *path, char *target, int size)
+{
+    FILE *input;
+    size_t len;
+
+    if (size < 2)
+        return 0;
+    input = fopen(path, "r");
+    if (!input)
+        return 0;
+    len = fread(target, 1, size - 1, input);
+    fclose(input);
+    target[len] = '\0';
+    return len > 0;
+}
+
+int findhome(char *home, int size)
+{
+    const char *name;
+    const char *value;
+    struct passwd *entry;
+
+    name = getenv("SUDO_USER");
+    if (name)
+    {
+        entry = getpwnam(name);
+        if (entry && entry->pw_dir)
+        {
+            snprintf(home, size, "%s", entry->pw_dir);
+            return 1;
+        }
+    }
+    value = getenv("HOME");
+    if (value)
+    {
+        snprintf(home, size, "%s", value);
+        return 1;
+    }
+    entry = getpwuid(getuid());
+    if (entry && entry->pw_dir)
+    {
+        snprintf(home, size, "%s", entry->pw_dir);
+        return 1;
+    }
+    return 0;
+}
+
+int finddevice(char *path, int size)
+{
+    DIR *dir;
+    struct dirent *entry;
+    const char *base = "/sys/class/hidraw";
+    char info[1024];
+    char full[512];
+    char resolved[512];
+
+    dir = opendir(base);
+    if (!dir)
+        return 0;
+    while ((entry = readdir(dir)) != NULL)
+    {
+        if (strncmp(entry->d_name, "hidraw", 6) != 0)
+            continue;
+        snprintf(full, sizeof(full), "%s/%s/device/uevent", base, entry->d_name);
+        if (!readfile(full, info, sizeof(info)))
+            continue;
+        if (!strstr(info, "0000320F:0000505B"))
+            continue;
+        snprintf(full, sizeof(full), "%s/%s/device", base, entry->d_name);
+        if (!realpath(full, resolved))
+            continue;
+        if (!strstr(resolved, ":1.1/"))
+            continue;
+        snprintf(path, size, "/dev/%s", entry->d_name);
+        closedir(dir);
+        return 1;
+    }
+    closedir(dir);
+    return 0;
+}
+
 int findversion(char *version, int size)
 {
+    DIR *dir;
+    struct dirent *entry;
     const char *base = "/sys/bus/usb/devices";
     char path[384];
     char vendor[16];
     char product[16];
     char raw[16];
     char major[3];
-    int bus;
-    int port;
 
-    for (bus = 1; bus < 5; bus++)
+    dir = opendir(base);
+    if (!dir)
+        return 0;
+    while ((entry = readdir(dir)) != NULL)
     {
-        for (port = 1; port < 10; port++)
-        {
-            snprintf(path, sizeof(path), "%s/%d-%d/idVendor", base, bus, port);
-            if (!readtext(path, vendor, sizeof(vendor)) || strcmp(vendor, "320f") != 0)
-                continue;
-            snprintf(path, sizeof(path), "%s/%d-%d/idProduct", base, bus, port);
-            if (!readtext(path, product, sizeof(product)) || strcmp(product, "505b") != 0)
-                continue;
-            snprintf(path, sizeof(path), "%s/%d-%d/bcdDevice", base, bus, port);
-            if (!readtext(path, raw, sizeof(raw)) || strlen(raw) < 4)
-                continue;
-            major[0] = raw[0];
-            major[1] = raw[1];
-            major[2] = '\0';
-            snprintf(version, size, "%d.%c%c", (int)strtol(major, NULL, 16), raw[2], raw[3]);
-            return 1;
-        }
+        if (entry->d_name[0] == '.')
+            continue;
+        snprintf(path, sizeof(path), "%s/%s/idVendor", base, entry->d_name);
+        if (!readtext(path, vendor, sizeof(vendor)) || strcmp(vendor, "320f") != 0)
+            continue;
+        snprintf(path, sizeof(path), "%s/%s/idProduct", base, entry->d_name);
+        if (!readtext(path, product, sizeof(product)) || strcmp(product, "505b") != 0)
+            continue;
+        snprintf(path, sizeof(path), "%s/%s/bcdDevice", base, entry->d_name);
+        if (!readtext(path, raw, sizeof(raw)) || strlen(raw) < 4)
+            continue;
+        major[0] = raw[0];
+        major[1] = raw[1];
+        major[2] = '\0';
+        snprintf(version, size, "%d.%c%c", (int)strtol(major, NULL, 16), raw[2], raw[3]);
+        closedir(dir);
+        return 1;
     }
+    closedir(dir);
     return 0;
 }
 
@@ -134,11 +221,12 @@ int readchunk(int device, int address, int count, unsigned char *target)
 
 int main(void)
 {
-    const char *devicepath = "/dev/hidraw2";
-    const char *folder = "/home/cubbe/projects/AK820L";
+    char home[256];
+    char folder[512];
+    char devicepath[128];
     char stamp[32];
     char version[16];
-    char path[256];
+    char path[640];
     long moment;
     struct tm *calendar;
     FILE *output;
@@ -146,7 +234,12 @@ int main(void)
     int address;
     int offset;
 
-    mkdir(folder, 0755);
+    if (!findhome(home, sizeof(home)))
+        return 1;
+    snprintf(folder, sizeof(folder), "%s/projects/AK820L", home);
+
+    if (!finddevice(devicepath, sizeof(devicepath)))
+        return 1;
     moment = time(NULL);
     calendar = localtime(&moment);
     if (!calendar)
@@ -156,7 +249,7 @@ int main(void)
         return 1;
     snprintf(path, sizeof(path), "%s/firmware-%s-%s.bin", folder, version, stamp);
 
-    device = open(devicepath, 2);
+    device = open(devicepath, O_RDWR);
     if (device < 0)
         return 1;
 
