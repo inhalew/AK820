@@ -1,4 +1,4 @@
-## Ajjaz AK820 Reversing (NOT PRO/MAX Versions)
+## Ajjaz AK820 Reversing n stuff
 ### Specs:
   + VS11K28A Chip
   + 64kb Flash
